@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 
 use regex::{Regex, RegexBuilder};
 
-use crate::bin::ExError;
+use crate::bin::{get32, put32, ExError};
 use crate::exbuild::{ExBuild, FitAnswer};
 use crate::exmod::ExMod;
 use crate::fsutil::{self, eq_ignore_case, join_disc};
-use crate::wit;
+use crate::{gecko, ppc, wit};
 
 /// what the front end does for the build
 pub trait Ui: Sync {
@@ -166,6 +166,8 @@ pub struct Builder<'u> {
     wit: PathBuf,
     remove_en: bool,
     temp_gct: PathBuf,
+    temp_handler: PathBuf,
+    temp_handler_gct: PathBuf,
     pub state: State,
 }
 
@@ -174,8 +176,10 @@ impl<'u> Builder<'u> {
         // Set up wit
         let wit = wit::find_wit(&o.resources).unwrap_or_else(|| o.resources.join("wit").join("wit.exe"));
         let temp_gct = o.work.join("temp.gct");
+        let temp_handler = o.work.join("codehandler.bin");
+        let temp_handler_gct = o.work.join("codelist.gct");
         // Don't remove the _en suffix by default
-        Builder { o, ui, wit, remove_en: false, temp_gct, state: State::Analyze }
+        Builder { o, ui, wit, remove_en: false, temp_gct, temp_handler, temp_handler_gct, state: State::Analyze }
     }
 
     fn ssbb(&self) -> PathBuf { self.o.work.join("ssbb.d") }
@@ -205,6 +209,8 @@ impl<'u> Builder<'u> {
         let r = self.run_inner();
         // Clean up files
         let _ = fs::remove_file(&self.temp_gct);
+        let _ = fs::remove_file(&self.temp_handler);
+        let _ = fs::remove_file(&self.temp_handler_gct);
         match r {
             Ok(o) => End::Done(o),
             Err(StepErr::Cancel) => End::Cancelled,
@@ -757,16 +763,52 @@ impl<'u> Builder<'u> {
         let gct = if self.temp_gct.is_file() { self.temp_gct.clone() } else { PathBuf::from(&self.o.gct_file) };
 
         if gct.is_file() {
-            // Determine GCT file size
-            let gct_size = fsutil::file_len(&gct);
+            // The codes' own calls of the handler and their hook switching (PM and P+ move the hook between 0x80200984 and
+            // 0x801E9A2C, testing for and writing "b 0x800018A8") follow it to its new entry, and so do their patches of it
+            let mut gct_bytes = fs::read(&gct)?;
+            if let Ok(lines) = gecko::parse(&gct_bytes) {
+                let tail = gct_bytes.get(16 + 8 * lines.len()..).unwrap_or_default().to_vec();
+                let mut code = gecko::GeckoCode { name: "gct".into(), lines };
+                let from = gecko::HANDLER_STD + gecko::HANDLER_ENTRY_OFF;
+                let n = gecko::retarget_handler(&mut code, from, gecko::HANDLER_ADDR + gecko::HANDLER_ENTRY_OFF)
+                    + gecko::move_handler_patches(&mut code, gecko::HANDLER_STD, gecko::HANDLER_STD + 0x10C0, gecko::HANDLER_ADDR - gecko::HANDLER_STD);
+                if n > 0 {
+                    self.ui.status(&format!("gct: {n} reference(s) to the code handler moved to 0x{:08X}", gecko::HANDLER_ADDR + gecko::HANDLER_ENTRY_OFF));
+                    gct_bytes = gecko::build(&[code]);
+                    gct_bytes.extend_from_slice(&tail);
+                }
+            }
+            fs::write(&self.temp_handler_gct, &gct_bytes)?;
+            let gct = self.temp_handler_gct.clone();
+            let gct_size = gct_bytes.len();
 
             // Set up offset
             let offset = self.o.offset.clone().unwrap_or_else(|| "80570000".into());
 
-            let patch = self.o.resources.join("patch");
-            patch_args.push("NEW=TEXT,80001800,10C0".into());
-            patch_args.push(format!("LOAD=80001800,{}", patch.join("codehandler.bin").display()));
-            patch_args.push(format!("XML={}", patch.join("PatchCommon.xml").display()));
+            let Ok(gct_addr) = u32::from_str_radix(offset.trim_start_matches("0x"), 16) else {
+                return Err(self.stop(&format!("Invalid GCT offset '{offset}', stopping build...")));
+            };
+
+            // BrawlBuilder's handler, assembled for 0x80001800, runs at 0x80001900 (loaders overwrite 0x80001800, see gecko::HANDLER_ADDR)
+            let mut handler = fs::read(self.o.resources.join("patch").join("codehandler.bin"))?;
+            if handler.len() != 0x10C0 {
+                return Err(self.stop("Resources/patch/codehandler.bin is not BrawlBuilder's code handler, stopping build..."));
+            }
+            gecko::relocate_handler(&mut handler, gecko::HANDLER_STD, gecko::HANDLER_ADDR).map_err(|e| self.stop(&e.0))?;
+            // where it reads the code list (two lis/ori pairs) and where it returns to after the VBI hook (was PatchCommon.xml)
+            for o in [0x4DC, 0x758] {
+                let (lis, ori) = (get32(&handler, o), get32(&handler, o + 4));
+                put32(&mut handler, o, (lis & 0xFFFF_0000) | (gct_addr >> 16));
+                put32(&mut handler, o + 4, (ori & 0xFFFF_0000) | (gct_addr & 0xFFFF));
+            }
+            put32(&mut handler, 0xF78, 0x80200B84);
+            fs::write(&self.temp_handler, &handler)?;
+            patch_args.push(format!("NEW=TEXT,{:08X},{:X}", gecko::HANDLER_ADDR, handler.len()));
+            patch_args.push(format!("LOAD={:08X},{}", gecko::HANDLER_ADDR, self.temp_handler.display()));
+            // the VBI hook into the handler, no .bss clear (the GCT lives in .bss), and the call at 0x803E9930 nopped, as BrawlBuilder did
+            patch_args.push(format!("80200984={:08X}", ppc::b(0x80200984, gecko::HANDLER_ADDR + gecko::HANDLER_ENTRY_OFF, false)));
+            patch_args.push("800042B8=60000000".into());
+            patch_args.push("803E9930=60000000".into());
             patch_args.push(format!("NEW=DATA,{offset},{gct_size:X}"));
             patch_args.push(format!("LOAD={offset},{}", gct.display()));
         } else if !self.o.gct_file.is_empty() {

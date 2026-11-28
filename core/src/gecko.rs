@@ -25,6 +25,17 @@ pub const HEAP_SIZE: u32 = 0x20000;
 pub const VAN_ARENA_HI: u32 = 0x817DA5A0;
 pub const MEM_TOP: u32 = 0x81800000;
 
+/// Where Gecko code handlers are assembled for (and where launchers put them).
+pub const HANDLER_STD: u32 = 0x80001800;
+/// Where the builds put the handler instead. Loaders own 0x80001800: RVLoader's Hiidra copies its PADRead wrapper to
+/// 0x80001800-0x800018D0 and keeps pad data up to 0x80001900 after main.dol is loaded (in every PADRead mode, for any game
+/// that calls PADRead), so a handler there is overwritten and the game crashes the first time the hook runs it. Right past
+/// that, the handler still sits in low memory the game never uses (RVLoader's own cheat handler also starts here, but only
+/// with its cheats on, which a mod's codes rule out anyway).
+pub const HANDLER_ADDR: u32 = 0x80001900;
+/// the handler's entry, after its data block
+pub const HANDLER_ENTRY_OFF: u32 = 0xA8;
+
 pub fn parse(gct: &[u8]) -> Result<Vec<Line>> {
     require(gct.len() >= 16 && get32(gct, 0) == 0x00D0C0DE && get32(gct, 4) == 0x00D0C0DE, "not a GCT (missing 00D0C0DE header)")?;
     let mut l = Vec::new();
@@ -437,4 +448,274 @@ pub fn fix_heap_and_fst(
         i += step;
     }
     Ok(notes)
+}
+
+/// Move a handler image assembled for `from` to `to`: the pointer words in its data block and the addresses its code builds
+/// with "lis rX,0x8000" + ori / addi / a load-store displacement, when they point inside the handler. Returns how many moved.
+pub fn relocate_handler(h: &mut [u8], from: u32, to: u32) -> Result<usize> {
+    let end = from + h.len() as u32;
+    let inside = |a: u32| a >= from && a < end;
+    let delta = to.wrapping_sub(from);
+    let entry = (HANDLER_ENTRY_OFF as usize).min(h.len() & !3);
+    let mut n = 0;
+    for k in (0..entry).step_by(4) {
+        let w = get32(h, k);
+        if inside(w) {
+            put32(h, k, w.wrapping_add(delta));
+            n += 1;
+        }
+    }
+    // registers known to hold 0x80000000 at each instruction, following control flow: the classic handler sets r31 once on
+    // entry and builds its variables' addresses from it much later, in subroutines it calls ("ori r7,r31,0x1808")
+    let base = base_regs(h, entry);
+    let mut i = entry;
+    while i + 4 <= h.len() {
+        let v = get32(h, i);
+        let (op, rd, ra, d) = (v >> 26, (v >> 21) & 31, (v >> 16) & 31, v & 0xFFFF);
+        let b = base[(i - entry) / 4];
+        let signed = op != 24;
+        // ori from such a register, a load / store off one, or a load / store at an absolute (real-mode) address: the
+        // debugger exception path saves SRR1 with "stw r3,0x27B0(0)" before turning translation back on
+        let uses = match op {
+            24 => b & 1 << rd != 0,
+            14 => ra != 0 && b & 1 << ra != 0,
+            _ => D_FORM.contains(&op) && (ra == 0 || b & 1 << ra != 0),
+        };
+        if uses && (!signed || d < 0x8000) && inside(0x8000_0000 | d) {
+            let nd = d + delta;
+            require(nd <= if signed { 0x7FFF } else { 0xFFFF }, format!("handler address 0x8000{d:04X} cannot move by 0x{delta:X}"))?;
+            put32(h, i, (v & 0xFFFF_0000) | nd);
+            n += 1;
+        }
+        i += 4;
+    }
+    Ok(n)
+}
+
+/// For each instruction from `entry` on, the registers that hold 0x80000000 on every path reaching it ("lis rX,0x8000").
+/// A call's target starts with the caller's registers and the caller is assumed to get them back. Code reached no other
+/// way (an rfi's target, say) starts afresh with none known.
+fn base_regs(h: &[u8], entry: usize) -> Vec<u32> {
+    let count = h.len().saturating_sub(entry) / 4;
+    let mut at: Vec<Option<u32>> = vec![None; count];
+    while let Some(seed) = at.iter().position(|s| s.is_none()) {
+        at[seed] = Some(0);
+        let mut work = vec![seed];
+        while let Some(k) = work.pop() {
+            let pc = entry + 4 * k;
+            let v = get32(h, pc);
+            let mut out = at[k].unwrap() & !gpr_writes(v);
+            if v & 0xFC1F_FFFF == 0x3C00_8000 {
+                out |= 1 << ((v >> 21) & 31);
+            }
+            let rel = |disp: u32, bits: u32| (pc as i64 + ((disp << (32 - bits)) as i32 >> (32 - bits)) as i64) as usize;
+            let (link, always) = (v & 1 != 0, (v >> 21) & 0x14 == 0x14);
+            let mut next = Vec::new();
+            match v >> 26 {
+                18 => {
+                    if v & 2 == 0 {
+                        next.push(rel(v & 0x03FF_FFFC, 26));
+                    }
+                    if link {
+                        next.push(pc + 4);
+                    }
+                }
+                16 => {
+                    if v & 2 == 0 {
+                        next.push(rel(v & 0xFFFC, 16));
+                    }
+                    if !always || link {
+                        next.push(pc + 4);
+                    }
+                }
+                19 if matches!((v >> 1) & 0x3FF, 16 | 528) => {
+                    if !always || link {
+                        next.push(pc + 4); // conditional blr / bctr, or a call through lr / ctr
+                    }
+                }
+                19 if (v >> 1) & 0x3FF == 50 => {} // rfi
+                _ => next.push(pc + 4),
+            }
+            for t in next {
+                if t < entry || t % 4 != 0 || (t - entry) / 4 >= count {
+                    continue;
+                }
+                let j = (t - entry) / 4;
+                let merged = at[j].map_or(out, |s| s & out);
+                if at[j] != Some(merged) {
+                    at[j] = Some(merged);
+                    work.push(j);
+                }
+            }
+        }
+    }
+    at.into_iter().map(|s| s.unwrap_or(0)).collect()
+}
+
+/// the general registers `insn` may write, as a mask (conservative: when unsure, more)
+fn gpr_writes(insn: u32) -> u32 {
+    let (op, rd, ra) = (insn >> 26, (insn >> 21) & 31, (insn >> 16) & 31);
+    let update = matches!(op, 33 | 35 | 37 | 39 | 41 | 43 | 45 | 49 | 51 | 53 | 55); // lwzu, stwu, lfsu... also write rA
+    match op {
+        7 | 8 | 12..=15 => 1 << rd,
+        20 | 21 | 23..=29 => 1 << ra,
+        31 => 1 << rd | 1 << ra,
+        46 => !0u32 << rd, // lmw rD..r31
+        48..=55 => if update { 1 << ra } else { 0 }, // floating-point loads / stores
+        _ if D_FORM.contains(&op) => (if STORE_LIKE.contains(&op) { 0 } else { 1 << rd }) | if update { 1 << ra } else { 0 },
+        _ => 0,
+    }
+}
+
+/// where `insn` at `at` branches to, if it is a relative b / bl
+fn branch_target(at: u32, insn: u32) -> Option<u32> {
+    (insn >> 26 == 18 && insn & 2 == 0).then(|| at.wrapping_add((((insn & 0x03FF_FFFC) << 6) as i32 >> 6) as u32))
+}
+
+/// Point a code's own calls of the handler at its new entry (P+ also runs the handler from loading hooks:
+/// "lis r12,0x8000 ; ori r12,r12,0x18A8 ; mtctr r12 ; bctrl"): lis pairs building `from` in ASM payloads, C6 / 04 writes of a
+/// branch to it, and 20 / 22 tests for such a branch. Returns how many were changed.
+pub fn retarget_handler(c: &mut GeckoCode, from: u32, to: u32) -> usize {
+    let l = &mut c.lines;
+    let mut n = 0;
+    for (hdr, _, cnt) in asm_blocks(l) {
+        let lines = hdr + 1..(hdr + 1 + cnt).min(l.len());
+        let mut w: Vec<u32> = l[lines.clone()].iter().flat_map(|x| [x.a, x.b]).collect();
+        let mut changed = false;
+        for q in 0..w.len() {
+            let x = w[q];
+            if x >> 26 != 15 || (x >> 16) & 0x1F != 0 {
+                continue; // lis rX, hi
+            }
+            let end = (q + 8).min(w.len());
+            let Some((r, ori, lo)) = find_pair(&w[q + 1..end], (x >> 21) & 0x1F) else { continue };
+            let addr = ((x & 0xFFFF) << 16).wrapping_add(if ori { lo } else { lo as u16 as i16 as i32 as u32 });
+            if addr != from {
+                continue;
+            }
+            let nh = if ori { to >> 16 } else { (to.wrapping_add(0x8000) >> 16) & 0xFFFF };
+            w[q] = (x & 0xFFFF_0000) | nh;
+            w[q + 1 + r] = (w[q + 1 + r] & 0xFFFF_0000) | (to & 0xFFFF);
+            changed = true;
+            n += 1;
+        }
+        if changed {
+            for (k, li) in lines.enumerate() {
+                l[li] = Line::new(w[2 * k], w[2 * k + 1]);
+            }
+        }
+    }
+    let mut i = 0;
+    while i < l.len() {
+        let step = op_length(l, i).max(1);
+        let (a, b) = (l[i].a, l[i].b);
+        let t = (a >> 24) & 0xFE;
+        let ad = 0x8000_0000 | (a & 0x1FF_FFFF);
+        if a & 0x1000_0000 == 0 {
+            if t == 0xC6 && b == from {
+                l[i].b = to;
+                n += 1;
+            } else if matches!(t, 0x04 | 0x20 | 0x22) && branch_target(ad, b) == Some(from) {
+                // a hook written as a branch, or tested for: P+ moves its hook between 0x80200984 and 0x801E9A2C with
+                // "if [0x80200984] == b handler" / "write b handler" pairs
+                l[i].b = ppc::b(ad, to, b & 1 != 0);
+                n += 1;
+            }
+        }
+        i += step;
+    }
+    n
+}
+
+/// Codes that patch the handler itself follow it (PM 3.6 hooks BrawlBuilder's handler where it loads the code-list address,
+/// C2 0x80001CE0, and stores the hook's return address in its variable at 0x80002778): writes, hooks and tests at a
+/// ba-relative address in [lo, hi) move by `delta`. Returns how many moved.
+pub fn move_handler_patches(c: &mut GeckoCode, lo: u32, hi: u32, delta: u32) -> usize {
+    let l = &mut c.lines;
+    let mut n = 0;
+    let mut i = 0;
+    while i < l.len() {
+        let step = op_length(l, i).max(1);
+        let a = l[i].a;
+        let t = (a >> 24) & 0xFE;
+        let ad = 0x8000_0000 | (a & 0x1FF_FFFF);
+        let kind = matches!(t, 0x00 | 0x02 | 0x04 | 0x06 | 0x08 | 0xC2 | 0xC6 | 0xF2) || (0x20..=0x2E).contains(&t);
+        if kind && a & 0x1000_0000 == 0 && ad >= lo && ad < hi {
+            l[i].a = (a & 0xFE00_0000) | (ad.wrapping_add(delta) & 0x01FF_FFFF);
+            n += 1;
+        }
+        i += step;
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classic_handler_moves() {
+        let orig = include_bytes!("../../Resources/patch/codehandler.bin");
+        let mut h = orig.to_vec();
+        let n = relocate_handler(&mut h, HANDLER_STD, HANDLER_ADDR).unwrap();
+        // data-block pointer, its variables (mostly built from r31 = 0x80000000, set once on entry, some in subroutines),
+        // the SRR0 return and SRR1 save of the debugger path, the exit path and the default code list (twice)
+        let moved: Vec<usize> = (0..h.len()).step_by(4).filter(|&k| get32(&h, k) != get32(orig, k)).collect();
+        let want = [
+            0x8, 0x114, 0x1E8, 0x1F4, 0x208, 0x228, 0x238, 0x29C, 0x2C8, 0x2DC, 0x2EC, 0x350, 0x388, 0x428, 0x44C, 0x490, 0x4D0,
+            0x4E0, 0x4F0, 0x500, 0x638, 0x648, 0x6B0, 0x75C, 0x760,
+        ];
+        assert_eq!(moved, want, "{:x?}", moved);
+        assert_eq!(n, moved.len());
+        assert_eq!(get32(&h, 0x8), 0x80002874);
+        assert_eq!(get32(&h, 0x114), 0x63F22874); // ori r18,r31,0x2874: where it keeps its caller's return address
+        assert_eq!(get32(&h, 0x2C8), 0x906028B0);
+        assert_eq!(get32(&h, 0x4E0), 0x618C29B8);
+        assert_eq!(get32(&h, 0x760), 0x63E71908); // in the subroutine called at +0x100
+    }
+
+    #[test]
+    fn handler_calls_retarget() {
+        let mut c = GeckoCode {
+            name: "t".into(),
+            lines: vec![
+                Line::new(0xC2016C30, 2),
+                Line::new(0x3D808000, 0x618C18A8),
+                Line::new(0x7D8903A6, 0x4E800421),
+                Line::new(0xC6200984, 0x800018A8),
+                Line::new(0x04200984, ppc::b(0x80200984, 0x800018A8, false)),
+                Line::new(0x20200984, 0x4BE00F24),
+                Line::new(0x201E9A2C, 0x4BE17E7C),
+                Line::new(0x20497ED0, 0x00000001),
+            ],
+        };
+        assert_eq!(retarget_handler(&mut c, 0x800018A8, 0x800019A8), 5);
+        assert_eq!(c.lines[5].b, ppc::b(0x80200984, 0x800019A8, false));
+        assert_eq!(c.lines[6].b, ppc::b(0x801E9A2C, 0x800019A8, false));
+        assert_eq!(c.lines[7].b, 1);
+        assert_eq!(c.lines[1], Line::new(0x3D808000, 0x618C19A8));
+        assert_eq!(c.lines[3].b, 0x800019A8);
+        assert_eq!(c.lines[4].b, ppc::b(0x80200984, 0x800019A8, false));
+    }
+
+    #[test]
+    fn handler_patches_move() {
+        let mut c = GeckoCode {
+            name: "t".into(),
+            lines: vec![
+                Line::new(0x06001198, 8),
+                Line::new(0x38C7004C, 0x7CE33B78),
+                Line::new(0x04002778, 0x80023D5C),
+                Line::new(0xC2001CE0, 1),
+                Line::new(0x3D808058, 0x618C0FE0),
+                Line::new(0x14002778, 0),
+            ],
+        };
+        assert_eq!(move_handler_patches(&mut c, 0x80001800, 0x800028C0, 0x100), 2);
+        assert_eq!(c.lines[0].a, 0x06001198);
+        assert_eq!(c.lines[2].a, 0x04002878);
+        assert_eq!(c.lines[3].a, 0xC2001DE0);
+        assert_eq!(c.lines[4].a, 0x3D808058);
+        assert_eq!(c.lines[5].a, 0x14002778);
+    }
 }
