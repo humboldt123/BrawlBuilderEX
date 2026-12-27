@@ -2,8 +2,9 @@
 //! self-contained disc tree - no SD card, no launcher, no cheat file. Nothing in here is specific to one mod:
 //!   1. SD card on the disc  : the mod folder goes onto the disc unchanged as pack files (sdpack) and Brawl's FA (SD) file API is
 //!                              redirected to them (shims), so every SD reader of the mod keeps working
-//!   2. launcher pre-pass    : the code handler (from the mod's own launcher) and the code list are embedded in main.dol at the address
-//!                              the launcher used (gc.txt codeliststart - lists built with GCTRealMate -b point into themselves),
+//!   2. launcher pre-pass    : the code handler (from the mod's own launcher, moved from 0x80001800 to 0x80001900 where loaders leave
+//!                              it alone) and the code list are embedded in main.dol, the list at the address the launcher used
+//!                              (gc.txt codeliststart - lists built with GCTRealMate -b point into themselves),
 //!                              hooked like the launcher (VBI), and the unconditional writes and C2 hooks are installed statically
 //!   3. memory layout        : the pack's hash table and the EX RAM go at the top of the MEM2 arena (MEM1 stays vanilla); only if the FST
 //!                              outgrows the vanilla one do they go under it, with heaps the mod hard-codes there moved down
@@ -22,15 +23,18 @@ use crate::gecko::{self, GeckoCode, Line, MEM_TOP, VAN_ARENA_HI};
 use crate::{lz, ppc, sdpack, shims, thp};
 
 pub const VANILLA_MAIN_DOL_SHA1: &str = "a09cb9af20ae8356396374c27e31883d893f9ebe";
-const HANDLER_ADDR: u32 = 0x80001800;
-const HANDLER_ENTRY: u32 = 0x800018A8;
+// the launcher's handler runs at 0x80001900, not 0x80001800 (see gecko::HANDLER_ADDR), so codes calling it are pointed there too
+const HANDLER_ADDR: u32 = gecko::HANDLER_ADDR;
+const HANDLER_ENTRY: u32 = HANDLER_ADDR + gecko::HANDLER_ENTRY_OFF;
+const LAUNCHER_ENTRY: u32 = gecko::HANDLER_STD + gecko::HANDLER_ENTRY_OFF;
 const VBI_HOOK: u32 = 0x80200984;
 const BSS_CLEAR_CALL: u32 = 0x800042B8;
 const GAME_ID_ADDR: u32 = 0x805A14B8;
 const SD_MOUNTED: u32 = 0x805664EC;
 const BSS_LO: u32 = 0x80494880;
 const BSS_HI: u32 = 0x805A5154;
-const LOW_LO: u32 = 0x800022C0;
+// low memory after the handler (0xAA8 bytes, rounded up)
+const LOW_LO: u32 = HANDLER_ADDR + 0xAC0;
 const LOW_HI: u32 = 0x80003000;
 // the EX RAM block + hash table are placed at boot FST_MARGIN below the FST (MEM1 layout); the arena/heap move is sized for an FST up to
 // FST_SLACK bigger than this builder computes (Dolphin lays out folder-boot FSTs ~8 KiB bigger than wit images)
@@ -89,6 +93,14 @@ impl<'a> Default for ExBuild<'a> {
             subspace_list: None,
         }
     }
+}
+
+/// the code's own calls and patches of the launcher's handler, pointed at where the handler now is
+fn handler_calls(c: &mut GeckoCode) -> Option<String> {
+    let end = gecko::HANDLER_STD + crate::exmod::HANDLER_LENGTH as u32;
+    let n = gecko::retarget_handler(c, LAUNCHER_ENTRY, HANDLER_ENTRY)
+        + gecko::move_handler_patches(c, gecko::HANDLER_STD, end, HANDLER_ADDR - gecko::HANDLER_STD);
+    (n > 0).then(|| format!("{n} reference(s) to the code handler moved with it to 0x{HANDLER_ADDR:08X}"))
 }
 
 pub fn arena_hi(fst: u32) -> u32 {
@@ -256,7 +268,8 @@ impl<'a> ExBuild<'a> {
         let van = Dol::new(&van_dol);
         let dol_word = |a: u32| van.read_or0(a);
         for c in codes.iter_mut() {
-            let notes = gecko::fix_heap_and_fst(c, delta, &mut fst_name, &mut string_addr, &dol_word)?;
+            let mut notes = gecko::fix_heap_and_fst(c, delta, &mut fst_name, &mut string_addr, &dol_word)?;
+            notes.extend(handler_calls(c));
             if !notes.is_empty() {
                 self.report.push(format!("{}: {}", c.name, notes.join("; ")));
             }
@@ -270,6 +283,7 @@ impl<'a> ExBuild<'a> {
             let mut notes = Vec::new();
             for c in parts.iter_mut() {
                 notes.extend(gecko::fix_heap_and_fst(c, delta, &mut fst_name, &mut string_addr, &dol_word)?);
+                notes.extend(handler_calls(c));
             }
             if !notes.is_empty() {
                 put(&fsutil::join_disc(&files, disc), &gecko::build(&parts))?;
@@ -410,6 +424,7 @@ impl<'a> ExBuild<'a> {
         require(shim.len() as u32 <= shim_len, "EX helpers grew")?;
         let mut h = m.handler.clone();
         require(get32(&h, 0x104) == 0x3DE08000 && get32(&h, 0x108) == 0x61EF22A8, "unexpected handler template")?;
+        gecko::relocate_handler(&mut h, gecko::HANDLER_STD, HANDLER_ADDR)?;
         put32(&mut h, 0x104, 0x3DE00000 | (cl >> 16));
         put32(&mut h, 0x108, 0x61EF0000 | (cl & 0xFFFF));
         dol.add(HANDLER_ADDR, &h, true)?;
@@ -436,7 +451,7 @@ impl<'a> ExBuild<'a> {
                 }
             }
         }
-        (self.log)(&format!("main.dol: code handler @0x80001800, code list @0x{cl:08X}, EX helpers @0x{shim_base:08X}, SD file API -> disc"));
+        (self.log)(&format!("main.dol: code handler @0x{HANDLER_ADDR:08X}, code list @0x{cl:08X}, EX helpers @0x{shim_base:08X}, SD file API -> disc"));
         Ok(())
     }
 
