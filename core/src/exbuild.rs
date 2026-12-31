@@ -33,6 +33,9 @@ const GAME_ID_ADDR: u32 = 0x805A14B8;
 const SD_MOUNTED: u32 = 0x805664EC;
 const BSS_LO: u32 = 0x80494880;
 const BSS_HI: u32 = 0x805A5154;
+/// the main thread's stack, unused at its lower end: mods keep routines there that their hooks in main.dol call
+const STACK_LO: u32 = 0x805A5160;
+const STACK_HI: u32 = 0x805B5158;
 // low memory after the handler (0xAA8 bytes, rounded up)
 const LOW_LO: u32 = HANDLER_ADDR + 0xAC0;
 const LOW_HI: u32 = 0x80003000;
@@ -238,6 +241,15 @@ impl<'a> ExBuild<'a> {
             }
         }
 
+        // The mod's "is there an SD card" tests: its files are on the disc, so what depends on them always applies, and can be installed below
+        // before the game starts instead of by the handler while it runs
+        for c in codes.iter_mut() {
+            let n = gecko::drop_flag_tests(c, SD_MOUNTED);
+            if n > 0 {
+                self.report.push(format!("{}: {n} test(s) for an SD card removed", c.name));
+            }
+        }
+
         // code fix-ups (heap pointers, FST-name pointers)
         let cl = m.code_list_start;
         let cl_sec = cl & !0x1F;
@@ -348,7 +360,7 @@ impl<'a> ExBuild<'a> {
                 if dol.covers(va, b.len()) {
                     dol.write_bytes(va, &b)?;
                     nin += 1;
-                } else if va >= BSS_LO && va as u64 + b.len() as u64 <= BSS_HI as u64 && dol.free(va, b.len()) {
+                } else if [(BSS_LO, BSS_HI), (STACK_LO, STACK_HI)].iter().any(|r| va >= r.0 && va as u64 + b.len() as u64 <= r.1 as u64) && dol.free(va, b.len()) {
                     for (k, &v) in b.iter().enumerate() {
                         extra.insert(va + k as u32, v);
                     }
@@ -389,6 +401,8 @@ impl<'a> ExBuild<'a> {
                 }
             }
         }
+        // each block takes a main.dol section, and the handler, the helpers and the code list need one each
+        join_blobs(&mut blobs, dol.free_sections().saturating_sub(3), &dol, (cl_sec, data_end))?;
         (self.log)(&format!("launcher pre-pass: {nin} writes into main.dol, {nbss} into .bss, {nrt} runtime-only, {nhook} C2 hooks installed"));
         // handler, EX helpers (text), code list + strings + helper data (data), baked .bss blocks
         let mut protect: Vec<(u32, u32)> = vec![(cl_sec, data_end)];
@@ -397,7 +411,6 @@ impl<'a> ExBuild<'a> {
         // 0x80002778, Legacy TE's Tags Controls keeps a flag at 0x80002800 that redirects boot to the Controls menu), else after the code list
         let mut est = protect.clone();
         est.push((0, 0));
-        let shim_len = shims::build(0x80002000, &est, &pk, target_hi, FST_MARGIN, mem2)?.0.len() as u32;
         let mut used = gecko::writes_in(&gct, LOW_LO, LOW_HI);
         for (src, _) in &extra_gcts {
             let raw = fs::read(src)?;
@@ -405,8 +418,14 @@ impl<'a> ExBuild<'a> {
                 used.extend(gecko::writes_in(&gecko::parse(&raw)?, LOW_LO, LOW_HI));
             }
         }
+        // the part for the handler's writes goes right after the handler, in its section, if no code touches that; else with the helpers
+        let writes_at = HANDLER_ADDR + m.handler.len() as u32;
+        let writes_end = writes_at + shims::build_writes(writes_at, HANDLER_ADDR, 0).0.len() as u32;
+        let writes_low = writes_at % 4 == 0 && writes_end <= LOW_HI && !used.iter().any(|u| u.0 < writes_end && u.1 > writes_at);
+        let in_shims = (!writes_low).then_some(HANDLER_ADDR);
+        let shim_len = shims::build(0x80002000, &est, &pk, in_shims, target_hi, FST_MARGIN, mem2)?.0.len() as u32;
         let mut shim_base = 0u32;
-        let mut at = LOW_LO;
+        let mut at = if writes_low { LOW_LO.max((writes_end + 0x1F) & !0x1F) } else { LOW_LO };
         while at + shim_len <= LOW_HI {
             let hit: Vec<&(u32, u32)> = used.iter().filter(|u| u.0 < at + shim_len && u.1 > at).collect();
             if hit.is_empty() {
@@ -420,13 +439,26 @@ impl<'a> ExBuild<'a> {
             protect.push((shim_base, (shim_base + shim_len + 0x1F) & !0x1F));
             require(shim_base + shim_len <= m.code_list_end, "no room for the EX helpers (low memory is used by the mod's codes and the code list area is full)")?;
         }
-        let (shim, labels) = shims::build(shim_base, &protect, &pk, target_hi, FST_MARGIN, mem2)?;
+        let (shim, mut labels) = shims::build(shim_base, &protect, &pk, in_shims, target_hi, FST_MARGIN, mem2)?;
         require(shim.len() as u32 <= shim_len, "EX helpers grew")?;
         let mut h = m.handler.clone();
         require(get32(&h, 0x104) == 0x3DE08000 && get32(&h, 0x108) == 0x61EF22A8, "unexpected handler template")?;
         gecko::relocate_handler(&mut h, gecko::HANDLER_STD, HANDLER_ADDR)?;
         put32(&mut h, 0x104, 0x3DE00000 | (cl >> 16));
         put32(&mut h, 0x108, 0x61EF0000 | (cl & 0xFFFF));
+        if shims::HANDLER_WRITES.iter().all(|w| get32(&h, w.0 as usize) == w.1) {
+            if writes_low {
+                let (code, l) = shims::build_writes(writes_at, HANDLER_ADDR, labels["ram"]);
+                h.extend_from_slice(&code);
+                labels.extend(l);
+            }
+            for (off, _, label) in shims::HANDLER_WRITES {
+                put32(&mut h, off as usize, ppc::b(HANDLER_ADDR + off, labels[label], false));
+            }
+            self.report.push("code handler: tells the processor of the code it changes".into());
+        } else {
+            self.report.push("code handler: not the usual one, its writes were left as they are".into());
+        }
         dol.add(HANDLER_ADDR, &h, true)?;
         dol.add(shim_base, &shim, true)?;
         dol.write(BSS_CLEAR_CALL, ppc::b(BSS_CLEAR_CALL, labels["bss"], true), Some(0x48000185))?;
@@ -666,3 +698,45 @@ fn uses_heap(codes: &[GeckoCode], extra_gcts: &[(PathBuf, String)], sd: &[(PathB
 
 #[allow(dead_code)]
 fn _e(_: ExError) {}
+
+/// Join the blocks with the least between them until there are at most `max`. What is between is .bss, so 0 either way: a join must not
+/// reach over a section of main.dol or the code list.
+fn join_blobs(blobs: &mut Vec<(u32, Vec<u8>)>, max: usize, dol: &Dol, list: (u32, u32)) -> Result<()> {
+    blobs.sort_by_key(|b| b.0);
+    let end = |b: &(u32, Vec<u8>)| b.0 + b.1.len() as u32;
+    while blobs.len() > max {
+        let best = (1..blobs.len())
+            .filter(|&i| {
+                let (lo, hi) = (end(&blobs[i - 1]), blobs[i].0);
+                lo <= hi && !(lo < list.1 && list.0 < hi) && dol.free(lo, (hi - lo) as usize)
+            })
+            .min_by_key(|&i| blobs[i].0 - end(&blobs[i - 1]));
+        let Some(i) = best else { return require(false, "no free main.dol section left for the baked writes") };
+        let next = blobs.remove(i);
+        let into = &mut blobs[i - 1];
+        into.1.resize((next.0 - into.0) as usize, 0);
+        into.1.extend_from_slice(&next.1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blobs_join() {
+        let dol = Dol::new(&[0u8; 0x100]);
+        let blob = |va: u32, v: u8| (va, vec![v; 0x20]);
+        let make = || vec![blob(0x80509000, 3), blob(0x80500000, 1), blob(0x80501000, 2), blob(0x80509100, 4)];
+        let mut b = make();
+        join_blobs(&mut b, 3, &dol, (0, 0)).unwrap();
+        assert_eq!(b.iter().map(|x| (x.0, x.1.len())).collect::<Vec<_>>(), [(0x80500000, 0x20), (0x80501000, 0x20), (0x80509000, 0x120)]);
+        assert_eq!((b[2].1[0x1F], b[2].1[0x20], b[2].1[0xFF], b[2].1[0x100]), (3, 0, 0, 4));
+        // never over the code list
+        let mut b = make();
+        join_blobs(&mut b, 2, &dol, (0x80509040, 0x80509080)).unwrap();
+        assert_eq!(b.iter().map(|x| x.0).collect::<Vec<_>>(), [0x80500000, 0x80509100]);
+        assert!(join_blobs(&mut b, 1, &dol, (0x80509040, 0x80509080)).is_err());
+    }
+}

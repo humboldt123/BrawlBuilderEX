@@ -157,6 +157,38 @@ pub fn split_at_terminators(l: &[Line]) -> Vec<GeckoCode> {
     o
 }
 
+/// Remove a code's tests "if the word at `flag` isn't 0" when all that follows them, up to the code's full terminator, depends on them.
+/// The line stays, as one that ends no ifs: lists point into themselves. Returns how many were removed.
+pub fn drop_flag_tests(c: &mut GeckoCode, flag: u32) -> usize {
+    let l = &mut c.lines;
+    let (mut n, mut i, mut depth) = (0, 0, 0);
+    while i < l.len() {
+        let step = op_length(l, i).max(1);
+        let t = (l[i].a >> 24) & 0xFE;
+        if t == 0xE0 {
+            depth = 0;
+        } else if t == 0xE2 {
+            depth = 0i64.max(depth - (l[i].a & 0xFF) as i64);
+        } else if (0x20..=0x3E).contains(&t) {
+            if depth == 0 && l[i] == Line::new(0x2200_0000 | (flag & 0x01FF_FFFF), 0) {
+                let mut k = i + step;
+                while k < l.len() && !matches!((l[k].a >> 24) & 0xFE, 0xE0 | 0xE2) {
+                    k += op_length(l, k).max(1);
+                }
+                if k >= l.len() || (l[k].a >> 24) & 0xFE == 0xE0 {
+                    l[i] = Line::new(0xE200_0000, 0);
+                    n += 1;
+                    i += step;
+                    continue;
+                }
+            }
+            depth += 1;
+        }
+        i += step;
+    }
+    n
+}
+
 fn is_hex(s: &str) -> bool {
     s.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -374,19 +406,20 @@ pub fn fix_heap_and_fst(
             continue;
         };
         let addr = (hi << 16).wrapping_add(if ori { lo } else { lo as u16 as i16 as i32 as u32 });
-        let neu = if addr >= HEAP_OLD && addr < HEAP_OLD + HEAP_SIZE {
-            addr.wrapping_add(delta as u32)
-        } else if addr >= VAN_ARENA_HI && addr < MEM_TOP {
-            match fst_name(addr) {
-                Some(s) => string_addr(&s),
-                None => {
-                    notes.push(format!("FST pointer {addr:x} not on a name (left)"));
-                    continue;
-                }
+        let mut moved = |addr: u32, notes: &mut Vec<String>| -> Option<u32> {
+            if addr >= HEAP_OLD && addr < HEAP_OLD + HEAP_SIZE {
+                return Some(addr.wrapping_add(delta as u32));
             }
-        } else {
-            continue;
+            if addr < VAN_ARENA_HI || addr >= MEM_TOP {
+                return None;
+            }
+            let name = fst_name(addr);
+            if name.is_none() {
+                notes.push(format!("FST pointer {addr:x} not on a name (left)"));
+            }
+            name.map(|s| string_addr(&s))
         };
+        let Some(neu) = moved(addr, &mut notes) else { continue };
         let nh = if ori { neu >> 16 } else { (neu.wrapping_add(0x8000) >> 16) & 0xFFFF };
         let nl = neu & 0xFFFF;
         if neu == addr {
@@ -403,6 +436,41 @@ pub fn fix_heap_and_fst(
         let wr = word(l, r);
         set(l, r, (wr & 0xFFFF0000) | nl);
         notes.push(format!("{addr:x} -> {neu:x}"));
+        // the lis can be the base of more than one address (Project+'s music code: "strm", ".brstm" and "000.brstm" from one): they move too,
+        // up to where the register gets another value or may have (a call)
+        let redefines = |u: u32| {
+            let (op, ra, rs) = (u >> 26, (u >> 16) & 0x1F, (u >> 21) & 0x1F);
+            if op == 24 { ra == reg } else { matches!(op, 14 | 15 | 32..=35 | 40..=43) && rs == reg }
+        };
+        if redefines(wr) {
+            continue;
+        }
+        let mut k = r + 1;
+        while k < wv.len() && wv[k].3 == wv[q].3 {
+            let u = word(l, k);
+            let (op, ra, rs) = (u >> 26, (u >> 16) & 0x1F, (u >> 21) & 0x1F);
+            if (matches!(op, 16 | 18 | 19) && u & 1 != 0) || u == ppc::BLR {
+                break;
+            }
+            let or2 = op == 24 && rs == reg;
+            if or2 || (D_FORM.contains(&op) && ra == reg) {
+                let lo2 = u & 0xFFFF;
+                let addr2 = (hi << 16).wrapping_add(if or2 { lo2 } else { lo2 as u16 as i16 as i32 as u32 });
+                match moved(addr2, &mut notes) {
+                    Some(n2) => {
+                        let h2 = if or2 { n2 >> 16 } else { (n2.wrapping_add(0x8000) >> 16) & 0xFFFF };
+                        require(h2 == nh, format!("{addr:08X} and {addr2:08X} share a lis but moved too far apart"))?;
+                        set(l, k, (u & 0xFFFF0000) | (n2 & 0xFFFF));
+                        notes.push(format!("{addr2:x} -> {n2:x} (same lis)"));
+                    }
+                    None => notes.push(format!("{addr2:x} shares the lis of {addr:x}, which moved (left)")),
+                }
+            }
+            if redefines(u) || (op == 31 && ((matches!((u >> 1) & 0x3FF, 23 | 87 | 279 | 343 | 266 | 40 | 235) && rs == reg) || ((u >> 1) & 0x3FF == 444 && ra == reg))) {
+                break;
+            }
+            k += 1;
+        }
     }
     if delta == 0 {
         return Ok(notes);
@@ -672,6 +740,45 @@ mod tests {
         assert_eq!(get32(&h, 0x2C8), 0x906028B0);
         assert_eq!(get32(&h, 0x4E0), 0x618C29B8);
         assert_eq!(get32(&h, 0x760), 0x63E71908); // in the subroutine called at +0x100
+    }
+
+    #[test]
+    fn shared_lis_moves() {
+        // CSE.asm: r5 = "strm", r7 = ".brstm", r8 = "000.brstm", then another use of r8 as a plain register
+        let w = [0x3D00817Fu32, 0x61057E23, 0x3D808054, 0x80CCEFD0, 0x61077E2B, 0x61087E28, 0x7C064000, 0x38E80009];
+        let mut lines = vec![Line::new(0xC2000000 | 0x1CDF84, 4)];
+        lines.extend(w.chunks(2).map(|x| Line::new(x[0], x[1])));
+        let mut c = GeckoCode { name: "t".into(), lines };
+        let table = b"strm\x00000.brstm\0";
+        let mut name = |a: u32| table.get((a - 0x817F7E23) as usize..).map(|t| t[..=t.iter().position(|&b| b == 0).unwrap()].to_vec());
+        let mut blob: Vec<u8> = Vec::new();
+        let mut place = |s: &[u8]| {
+            blob.extend_from_slice(s);
+            0x8057F420 + (blob.len() - s.len()) as u32
+        };
+        fix_heap_and_fst(&mut c, 0, &mut name, &mut place, &|_| 0).unwrap();
+        let o: Vec<u32> = c.lines[1..].iter().flat_map(|l| [l.a, l.b]).collect();
+        assert_eq!(o, [0x3D008057, 0x6105F420, 0x3D808054, 0x80CCEFD0, 0x6107F425, 0x6108F42C, 0x7C064000, 0x38E80009]);
+        assert_eq!(blob, b"strm\0.brstm\x00000.brstm\0");
+    }
+
+    #[test]
+    fn sd_tests_go() {
+        let test = Line::new(0x225664EC, 0);
+        let hook = [Line::new(0xC201BF38, 1), Line::new(0x60000000, 0)];
+        let end = Line::new(0xE0000000, 0x80008000);
+        let run = |lines: Vec<Line>| {
+            let mut c = GeckoCode { name: "t".into(), lines };
+            let n = drop_flag_tests(&mut c, 0x805664EC);
+            let (mut w, mut h) = (Vec::new(), Vec::new());
+            static_ops(&c.lines, &mut w, &mut h);
+            (n, c.lines.len(), h.len())
+        };
+        assert_eq!(run(vec![test, hook[0], hook[1], end]), (1, 4, 1));
+        // ended by its own terminator, under another test, or another address: left
+        assert_eq!(run(vec![test, hook[0], hook[1], Line::new(0xE2000001, 0), end]), (0, 5, 0));
+        assert_eq!(run(vec![Line::new(0x20497ED0, 0), test, hook[0], hook[1], end]), (0, 5, 0));
+        assert_eq!(run(vec![Line::new(0x225664E8, 0), hook[0], hook[1], end]), (0, 4, 0));
     }
 
     #[test]

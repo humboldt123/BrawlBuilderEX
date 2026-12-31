@@ -67,6 +67,10 @@ impl Dol {
         (0..n).all(|k| self.section(va.wrapping_add(k as u32)).is_none())
     }
 
+    pub fn free_sections(&self) -> usize {
+        self.size.iter().filter(|&&n| n == 0).count()
+    }
+
     /// append a new section (data may also use a spare text slot)
     pub fn add(&mut self, va: u32, blob: &[u8], text: bool) -> Result<()> {
         let slots: Vec<usize> = if text { (0..7).collect() } else { (7..18).chain(0..7).collect() };

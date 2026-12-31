@@ -32,6 +32,13 @@ pub fn mullw(rt: i32, ra: i32, rb: i32) -> u32 { x(rt, ra, rb, 235) }
 pub fn divwu(rt: i32, ra: i32, rb: i32) -> u32 { x(rt, ra, rb, 459) }
 pub fn xor(ra: i32, rs: i32, rb: i32) -> u32 { x(rs, ra, rb, 316) }
 pub fn lwzx(rt: i32, ra: i32, rb: i32) -> u32 { x(rt, ra, rb, 23) }
+pub fn lbzx(rt: i32, ra: i32, rb: i32) -> u32 { x(rt, ra, rb, 87) }
+pub fn lhzx(rt: i32, ra: i32, rb: i32) -> u32 { x(rt, ra, rb, 279) }
+pub fn stbx(rs: i32, ra: i32, rb: i32) -> u32 { x(rs, ra, rb, 215) }
+pub fn sthx(rs: i32, ra: i32, rb: i32) -> u32 { x(rs, ra, rb, 407) }
+pub fn dcbst(ra: i32, rb: i32) -> u32 { x(0, ra, rb, 54) }
+pub fn icbi(ra: i32, rb: i32) -> u32 { x(0, ra, rb, 982) }
+pub const SYNC: u32 = 0x7C0004AC;
 pub fn rlwinm(ra: i32, rs: i32, sh: i32, mb: i32, me: i32) -> u32 {
     (21 << 26) | ((rs as u32) << 21) | ((ra as u32) << 16) | ((sh as u32) << 11) | ((mb as u32) << 6) | ((me as u32) << 1)
 }

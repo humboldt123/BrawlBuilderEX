@@ -18,9 +18,14 @@ pub const OS_LOCK_MUTEX: u32 = 0x801DEBB4;
 pub const OS_UNLOCK_MUTEX: u32 = 0x801DEC90;
 pub const MEMSET: u32 = 0x8000443C;
 
-pub const FA_ENTRIES: [(&str, u32, u32); 10] = [
+pub const FA_ENTRIES: [(&str, u32, u32); 19] = [
     ("open", 0x803EBEB8, 0x9421FFF0), ("read", 0x803EBEE4, 0x4BFFF7FC), ("seek", 0x803EBEE8, 0x9421FFF0),
     ("close", 0x803EBE8C, 0x9421FFF0), ("stat", 0x803EBF6C, 0x9421FFF0),
+    // looking through a folder (Syringe finds its plugins so)
+    ("first", 0x803EBF14, 0x9421FFF0), ("next", 0x803EBF40, 0x9421FFF0), ("first", 0x803EB72C, 0x9421FFE0), ("next", 0x803EB7A0, 0x9421FFF0),
+    // changes: the disc can't take them, and the library must not get one of our files (Project+ saves My Music's and the random stage settings)
+    ("write", 0x803EBF98, 0x4BFFF88C), ("write", 0x803EB824, 0x9421FFF0), ("deny", 0x803EC0CC, 0x9421FFF0), ("deny", 0x803EC200, 0x9421FFF0),
+    ("none", 0x803EC128, 0x9421FFF0),
     // the prfile2 functions under them (same arguments; FAF* only normalize the result) - P+Ex's THP streamer calls pf2_fread directly
     ("open", 0x803EB644, 0x9421FFD0), ("read", 0x803EB6E0, 0x9421FFF0), ("seek", 0x803EB708, 0x9421FFF0),
     ("close", 0x803EB620, 0x9421FFF0), ("stat", 0x803EB7C4, 0x9421FFE0),
@@ -38,10 +43,14 @@ const SIZE: i32 = 0xC;
 const BASE: i32 = 0x10;
 const FIP_SLOT: i32 = 0x14;
 const BOUNCE: i32 = 0x400;
+const LIST_RECORD: i32 = crate::sdpack::LIST_RECORD as i32;
 const BB: u32 = 0;
 const MTX: u32 = BOUNCE as u32;
 const INIT: u32 = MTX + 0x20;
-const FIP: u32 = INIT + 0x20;
+/// what the code handler has written in this run of it: 8 * count, 4 bytes free, then {address of a word, what was there before}
+const NOTES: u32 = INIT + 0x20;
+const NOTES_MAX: i32 = 0x83;
+const FIP: u32 = NOTES + 8 * (NOTES_MAX as u32 + 1);
 
 pub fn data_size(packs: usize) -> u32 {
     FIP + packs as u32 * 0x40 + (NSLOT * SLOT) as u32
@@ -209,7 +218,7 @@ fn sd_disc(a: &mut Asm, pk: &PackInfo) {
     a.label("fd_up");
     a.w(ppc::addi(26, 12, 1));
     a.br("fd_bl");
-    // every entry with this h1: read its 16-byte record (offset, size, h2) and compare h2
+    // every entry with this h1: read the header in front of its data (size, h2) and compare h2
     a.label("fd_scan");
     a.la(9, pk.count);
     a.w(ppc::cmplw(26, 9));
@@ -218,30 +227,30 @@ fn sd_disc(a: &mut Asm, pk: &PackInfo) {
     a.w(ppc::lwzx(0, 24, 11));
     a.w(ppc::cmplw(0, 30));
     a.bc("ne", "fd_no");
-    a.w(ppc::rlwinm(25, 26, 4, 0, 27));
-    a.la(9, pk.entries_off);
-    a.w(ppc::add(25, 25, 9)); // r25 = record offset in the pack
+    a.la(9, 4 * pk.count);
+    a.w(ppc::add(11, 11, 9));
+    a.w(ppc::lwzx(25, 24, 11)); // r25 = the data's offset | the pack's number
     lad(a, 3, FIP);
+    a.w(ppc::rlwinm(0, 25, 6, 21, 25));
+    a.w(ppc::add(3, 3, 0));
     lad(a, 4, BB);
     a.w(ppc::li(5, 0x20));
     a.w(ppc::rlwinm(6, 25, 0, 0, 26));
+    a.w(ppc::addi(6, 6, -0x20)); // its header is in front of it
     a.w(ppc::li(7, 2));
     a.bl_addr(DVD_READ_PRIO);
     a.w(ppc::cmpwi(3, 0));
     a.bc("lt", "fd_no");
     lad(a, 12, BB);
-    a.w(ppc::rlwinm(0, 25, 0, 27, 31));
-    a.w(ppc::add(12, 12, 0));
-    a.w(ppc::lwz(0, 8, 12));
+    a.w(ppc::lwz(0, 4, 12));
     a.w(ppc::cmplw(0, 29));
     a.bc("eq", "fd_hit");
     a.w(ppc::addi(26, 26, 1));
     a.br("fd_scan");
     a.label("fd_hit");
-    a.w(ppc::lwz(4, 0, 12));
-    a.w(ppc::lwz(5, 4, 12));
-    a.w(ppc::lwz(6, 12, 12));
-    a.w(ppc::rlwinm(6, 6, 6, 0, 25));
+    a.w(ppc::rlwinm(4, 25, 0, 0, 26));
+    a.w(ppc::lwz(5, 0, 12));
+    a.w(ppc::rlwinm(6, 25, 6, 21, 25));
     lad(a, 7, FIP);
     a.w(ppc::add(6, 6, 7));
     a.w(ppc::li(3, 1));
@@ -441,6 +450,290 @@ fn sd_disc(a: &mut Asm, pk: &PackInfo) {
     a.bl_addr(OS_UNLOCK_MUTEX);
     a.w(ppc::mr(3, 31));
     epilog(a, 3);
+
+    // size_t fwrite(buf, size, n, FILE*): only files that are in the pack can be open. "Written", or the game would report an error, but not kept
+    a.label("fa_write");
+    a.w(ppc::mr(3, 5));
+    a.w(ppc::BLR);
+    // making a folder, removing a file: -1. Opening a folder: 0
+    a.label("fa_deny");
+    a.w(ppc::li(3, -1));
+    a.w(ppc::BLR);
+    a.label("fa_none");
+    a.w(ppc::li(3, 0));
+    a.w(ppc::BLR);
+    // int FAFsfirst(pattern, attributes, FAEntryInfo* e): 0 and the first file of the folder that fits "*", "*.*", "*<end>" or a name; else -1.
+    // The folder's listing (sdpack) says what's in it. What FAFsnext needs is kept in the part of `e` that was the library's own:
+    // +0 the pack's DVDFileInfo, +4 the next record, +8 bytes left, +0xC 1: the whole name must fit, +0x20 the listing's key, +0x200 the end
+    a.label("fa_first");
+    prolog(a, 5);
+    a.w(ppc::mr(31, 5));
+    strip(a, 30, 3, "sf");
+    a.w(ppc::mr(12, 30));
+    a.w(ppc::li(0, 0));
+    a.w(ppc::stw(0, 8, 31));
+    a.w(ppc::addi(11, 31, 0x20));
+    a.w(ppc::mr(10, 11)); // r10 after the last '/' of the copy, r9 after that of the pattern
+    a.w(ppc::mr(9, 12));
+    a.w(ppc::li(0, 0x1D0));
+    a.w(ppc::mtctr(0));
+    a.label("sf_cp");
+    a.w(ppc::lbz(0, 0, 12));
+    a.w(ppc::stb(0, 0, 11));
+    a.w(ppc::addi(12, 12, 1));
+    a.w(ppc::addi(11, 11, 1));
+    a.w(ppc::cmpwi(0, 0));
+    a.bc("eq", "sf_cd");
+    a.w(ppc::cmpwi(0, 0x2F));
+    a.bc("ne", "sf_cn");
+    a.w(ppc::mr(10, 11));
+    a.w(ppc::mr(9, 12));
+    a.label("sf_cn");
+    a.bdnz("sf_cp");
+    a.br("sf_no");
+    a.label("sf_cd");
+    a.w(ppc::li(0, 0x2A));
+    a.w(ppc::stb(0, 0, 10));
+    a.w(ppc::li(0, 0));
+    a.w(ppc::stb(0, 1, 10));
+    // r8 = 1: a whole name; "*" goes, and "*.*" is everything
+    a.w(ppc::li(8, 1));
+    a.w(ppc::lbz(0, 0, 9));
+    a.w(ppc::cmpwi(0, 0x2A));
+    a.bc("ne", "sf_sx");
+    a.w(ppc::li(8, 0));
+    a.w(ppc::addi(9, 9, 1));
+    a.w(ppc::lbz(0, 0, 9));
+    a.w(ppc::cmpwi(0, 0x2E));
+    a.bc("ne", "sf_sx");
+    a.w(ppc::lbz(0, 1, 9));
+    a.w(ppc::cmpwi(0, 0x2A));
+    a.bc("ne", "sf_sx");
+    a.w(ppc::addi(9, 9, 2));
+    a.label("sf_sx");
+    a.w(ppc::stw(8, 0xC, 31));
+    a.w(ppc::addi(11, 31, 0x200));
+    a.w(ppc::li(0, 0x20));
+    a.w(ppc::mtctr(0));
+    a.label("sf_sc");
+    a.w(ppc::lbz(0, 0, 9));
+    a.w(ppc::stb(0, 0, 11));
+    a.w(ppc::addi(9, 9, 1));
+    a.w(ppc::addi(11, 11, 1));
+    a.w(ppc::cmpwi(0, 0));
+    a.bc("eq", "sf_sd");
+    a.bdnz("sf_sc");
+    a.br("sf_no");
+    a.label("sf_sd");
+    lad(a, 3, MTX);
+    a.bl_addr(OS_LOCK_MUTEX);
+    a.bl("ex_init");
+    a.w(ppc::cmpwi(3, 0));
+    a.bc("eq", "sf_un");
+    a.w(ppc::addi(3, 31, 0x20));
+    a.bl("ex_find");
+    a.w(ppc::cmpwi(3, 0));
+    a.bc("eq", "sf_un");
+    a.w(ppc::stw(6, 0, 31));
+    a.w(ppc::stw(4, 4, 31));
+    a.w(ppc::stw(5, 8, 31));
+    a.label("sf_un");
+    lad(a, 3, MTX);
+    a.bl_addr(OS_UNLOCK_MUTEX);
+    a.w(ppc::mr(3, 31));
+    a.bl("fa_next"); // (nothing left if it wasn't found)
+    a.br("sf_ret");
+    a.label("sf_no");
+    a.w(ppc::li(3, -1));
+    a.label("sf_ret");
+    epilog(a, 5);
+    // int FAFsnext(FAEntryInfo* e): 0 and the next one, else -1
+    a.label("fa_next");
+    prolog(a, 5);
+    a.w(ppc::mr(31, 3));
+    a.w(ppc::li(30, -1));
+    lad(a, 3, MTX);
+    a.bl_addr(OS_LOCK_MUTEX);
+    a.label("sn_l");
+    a.w(ppc::lwz(29, 8, 31));
+    a.w(ppc::cmpwi(29, LIST_RECORD));
+    a.bc("lt", "sn_ret");
+    a.w(ppc::lwz(3, 0, 31));
+    lad(a, 4, BB);
+    a.w(ppc::li(5, LIST_RECORD));
+    a.w(ppc::lwz(6, 4, 31));
+    a.w(ppc::addi(29, 29, -LIST_RECORD));
+    a.w(ppc::stw(29, 8, 31));
+    a.w(ppc::addi(0, 6, LIST_RECORD));
+    a.w(ppc::stw(0, 4, 31));
+    a.w(ppc::li(7, 2));
+    a.bl_addr(DVD_READ_PRIO);
+    a.w(ppc::cmpwi(3, 0));
+    a.bc("lt", "sn_ret");
+    // r12 the name's end, r11 the wanted end's: compared from there back
+    lad(a, 28, BB);
+    a.w(ppc::addi(12, 28, 7));
+    a.label("sn_e1");
+    a.w(ppc::addi(12, 12, 1));
+    a.w(ppc::lbz(0, 0, 12));
+    a.w(ppc::cmpwi(0, 0));
+    a.bc("ne", "sn_e1");
+    a.w(ppc::addi(11, 31, 0x1FF));
+    a.label("sn_e2");
+    a.w(ppc::addi(11, 11, 1));
+    a.w(ppc::lbz(0, 0, 11));
+    a.w(ppc::cmpwi(0, 0));
+    a.bc("ne", "sn_e2");
+    a.w(ppc::addi(10, 28, 8)); // the beginnings
+    a.w(ppc::addi(9, 31, 0x200));
+    a.label("sn_c");
+    a.w(ppc::cmplw(11, 9));
+    a.bc("eq", "sn_all");
+    a.w(ppc::cmplw(12, 10));
+    a.bc("eq", "sn_l");
+    a.w(ppc::addi(11, 11, -1));
+    a.w(ppc::addi(12, 12, -1));
+    a.w(ppc::lbz(8, 0, 11));
+    a.w(ppc::lbz(7, 0, 12));
+    lower(a, 8, "sn_a");
+    lower(a, 7, "sn_b");
+    a.w(ppc::cmpw(8, 7));
+    a.bc("eq", "sn_c");
+    a.br("sn_l");
+    a.label("sn_all");
+    a.w(ppc::lwz(0, 0xC, 31));
+    a.w(ppc::cmpwi(0, 0));
+    a.bc("eq", "sn_hit");
+    a.w(ppc::cmplw(12, 10));
+    a.bc("ne", "sn_l");
+    a.label("sn_hit");
+    a.w(ppc::li(30, 0));
+    a.w(ppc::stw(30, 0x224, 31)); // no dates
+    a.w(ppc::lwz(0, 0, 28));
+    a.w(ppc::stw(0, 0x228, 31)); // size
+    a.w(ppc::li(0, 0x20));
+    a.w(ppc::stb(0, 0x22C, 31)); // an ordinary file
+    a.w(ppc::stb(30, 0x22D, 31)); // no short name: the long one is always there
+    a.w(ppc::addi(12, 31, 0x23A));
+    a.label("sn_n");
+    a.w(ppc::lbz(0, 0, 10));
+    a.w(ppc::stb(0, 0, 12));
+    a.w(ppc::addi(10, 10, 1));
+    a.w(ppc::addi(12, 12, 1));
+    a.w(ppc::cmpwi(0, 0));
+    a.bc("ne", "sn_n");
+    a.label("sn_ret");
+    lad(a, 3, MTX);
+    a.bl_addr(OS_UNLOCK_MUTEX);
+    a.w(ppc::mr(3, 30));
+    epilog(a, 5);
+}
+
+/// reg = the ASCII letter in it as a lower case one (r0 is lost)
+fn lower(a: &mut Asm, reg: i32, tag: &str) {
+    a.w(ppc::addi(0, reg, -0x41));
+    a.w(ppc::cmplwi(0, 25));
+    a.bc("gt", tag);
+    a.w(ppc::addi(reg, reg, 0x20));
+    a.label(tag);
+}
+
+/// Where the launchers' code handler writes to memory for its 00 / 02, 04, 06, C2 and C6 codes, and its way out: (offset in it, the
+/// instruction, our label). It never tells the processor that it changed code (no dcbst / icbi), so code that was already in the instruction
+/// cache, or already translated by something that isn't an interpreter, goes on as it was. Each of these goes through `handler_writes` instead.
+pub const HANDLER_WRITES: [(u32, u32, &str); 8] = [
+    (0x21C, 0x7C8961AE, "hw_8"), (0x228, 0x7C89632E, "hw_16"), (0x240, 0x908C0000, "hw_32"), (0x25C, 0x7CA961AE, "hw_str"),
+    (0x750, 0x90AC0000, "hw_c6"), (0x764, 0x90AC0000, "hw_c2"), (0x77C, 0x90AB0000, "hw_back"), (0x154, 0x7F2000A6, "hw_end"),
+];
+
+/// The handler's writes, only when they change something (it runs every field). What makes a change of code be seen comes at its way out, and
+/// only for the words that aren't what they were when it began: codes of one list write over each other's words, so those change several times
+/// in each run and end as they were. Told each time, a recompiler makes the same code again every field, until its memory is full.
+/// The registers used (r5, r9, r11 where free, r18, r22-r24, r27, r30, lr, cr0) hold nothing of the handler's at these places.
+fn handler_writes(a: &mut Asm, handler: u32) {
+    // (old value's load, compare, write, base, index)
+    let forms: [(Vec<u32>, u32, i32, i32); 7] = [
+        (vec![ppc::lbzx(11, 9, 12), ppc::rlwinm(5, 4, 0, 24, 31), ppc::cmpw(11, 5)], ppc::stbx(4, 9, 12), 9, 12),
+        (vec![ppc::lhzx(11, 9, 12), ppc::rlwinm(5, 4, 0, 16, 31), ppc::cmpw(11, 5)], ppc::sthx(4, 9, 12), 9, 12),
+        (vec![ppc::lwz(9, 0, 12), ppc::cmpw(9, 4)], ppc::stw(4, 0, 12), 0, 12),
+        (vec![ppc::lbzx(11, 9, 12), ppc::cmpw(11, 5)], ppc::stbx(5, 9, 12), 9, 12),
+        (vec![ppc::lwz(9, 0, 12), ppc::cmpw(9, 5)], ppc::stw(5, 0, 12), 0, 12),
+        (vec![ppc::lwz(9, 0, 12), ppc::cmpw(9, 5)], ppc::stw(5, 0, 12), 0, 12),
+        (vec![ppc::lwz(9, 0, 11), ppc::cmpw(9, 5)], ppc::stw(5, 0, 11), 0, 11),
+    ];
+    for ((off, _, label), (same, write, ra, rb)) in HANDLER_WRITES.into_iter().zip(forms) {
+        let back = handler + off + 4;
+        a.label(label);
+        for w in same {
+            a.w(w);
+        }
+        a.wf(|pc, _| ppc::bc("eq", pc, pc + 0x10));
+        a.w(if ra == 0 { ppc::mr(30, rb) } else { ppc::add(30, ra, rb) });
+        a.bl("hw_note");
+        a.w(write);
+        a.wf(move |pc, _| ppc::b(pc, back, false));
+    }
+
+    // r30 = an address about to be written: its word is noted, unless it is already
+    a.label("hw_note");
+    a.w(ppc::rlwinm(30, 30, 0, 0, 29));
+    lad(a, 27, NOTES);
+    a.w(ppc::lwz(24, 0, 27));
+    a.w(ppc::add(23, 27, 24));
+    a.label("hn_next");
+    a.w(ppc::cmpw(23, 27));
+    a.bc("eq", "hn_new");
+    a.w(ppc::lwz(22, 0, 23));
+    a.w(ppc::addi(23, 23, -8));
+    a.w(ppc::cmpw(22, 30));
+    a.bc("ne", "hn_next");
+    a.w(ppc::BLR);
+    a.label("hn_new");
+    a.w(ppc::cmpwi(24, 8 * NOTES_MAX));
+    a.bc("lt", "hn_room");
+    a.w(ppc::mflr(22));
+    a.bl("hw_tell");
+    a.w(ppc::mtlr(22)); // (r24 = 0 now)
+    a.label("hn_room");
+    a.w(ppc::addi(24, 24, 8));
+    a.w(ppc::stw(24, 0, 27));
+    a.w(ppc::add(23, 27, 24));
+    a.w(ppc::stw(30, 0, 23));
+    a.w(ppc::lwz(22, 0, 30));
+    a.w(ppc::stw(22, 4, 23));
+    a.w(ppc::BLR);
+
+    // the handler's way out
+    a.label("hw_end");
+    a.bl("hw_tell");
+    a.w(HANDLER_WRITES[7].1);
+    a.wf(move |pc, _| ppc::b(pc, handler + HANDLER_WRITES[7].0 + 4, false));
+
+    // the processor is told of the noted words that aren't what they were; none is noted any more
+    a.label("hw_tell");
+    lad(a, 27, NOTES);
+    a.w(ppc::lwz(24, 0, 27));
+    a.w(ppc::add(23, 27, 24));
+    a.label("ht_next");
+    a.w(ppc::cmpw(23, 27));
+    a.bc("eq", "ht_done");
+    a.w(ppc::lwz(24, 0, 23));
+    a.w(ppc::lwz(18, 0, 24));
+    a.w(ppc::lwz(24, 4, 23));
+    a.w(ppc::cmpw(18, 24));
+    a.bc("eq", "ht_same");
+    a.w(ppc::lwz(24, 0, 23));
+    a.w(ppc::dcbst(0, 24));
+    a.w(ppc::SYNC);
+    a.w(ppc::icbi(0, 24));
+    a.label("ht_same");
+    a.w(ppc::addi(23, 23, -8));
+    a.br("ht_next");
+    a.label("ht_done");
+    a.w(ppc::li(24, 0));
+    a.w(ppc::stw(24, 0, 27));
+    a.w(ppc::SYNC);
+    a.w(ppc::BLR);
 }
 
 /// runs from __init_data (once per .bss section), before OSInit. On the first call the EX RAM block + hash table are placed:
@@ -546,13 +839,24 @@ fn bss_clear(a: &mut Asm, arena_hi: u32, below: u32, data_size: u32, mem2: bool)
     a.w(ppc::BLR);
 }
 
+/// the code handler's writes' part alone, for right after the handler; `ram`: where the RAM block's address is kept
+pub fn build_writes(base_addr: u32, handler: u32, ram: u32) -> (Vec<u8>, HashMap<String, u32>) {
+    let mut a = Asm::new(base_addr);
+    a.labels.insert("ram".into(), ram);
+    handler_writes(&mut a, handler);
+    (a.bytes(), a.labels.clone())
+}
+
 /// assemble at `base_addr`. RAM block + hash table: `fst_margin` below the FST (or at the top of MEM2 (`mem2`));
-/// `arena_hi`: fixed MEM1 arena top (0: leave / the block)
-pub fn build(base_addr: u32, protect: &[(u32, u32)], pack: &PackInfo, arena_hi: u32, fst_margin: u32, mem2: bool) -> Result<(Vec<u8>, HashMap<String, u32>)> {
+/// `arena_hi`: fixed MEM1 arena top (0: leave / the block); `handler`: where the code handler is, if its writes' part goes here too
+pub fn build(base_addr: u32, protect: &[(u32, u32)], pack: &PackInfo, handler: Option<u32>, arena_hi: u32, fst_margin: u32, mem2: bool) -> Result<(Vec<u8>, HashMap<String, u32>)> {
     let mut a = Asm::new(base_addr);
     let ds = data_size(pack.paths.len());
     bss_clear(&mut a, arena_hi, ((if mem2 { 0 } else { fst_margin }) + ds + pack.index_load + 0x1F) & !0x1F, ds, mem2);
     sd_disc(&mut a, pack);
+    if let Some(handler) = handler {
+        handler_writes(&mut a, handler);
+    }
     a.label("table");
     let mut prot = protect.to_vec();
     prot.sort_by_key(|r| r.0);
